@@ -16,13 +16,11 @@ app.get("/health", (_req, res) => {
 
 // ---------- Place an order (called by store-front) ----------
 app.post("/api/orders", async (req, res) => {
-  const { customerName, items } = req.body;
+  const { customerId, items } = req.body;
 
   // 1. Validate the request body
-  if (!customerName || !Array.isArray(items) || items.length === 0) {
-    return res
-      .status(400)
-      .json({ error: "customerName and items are required" });
+  if (!customerId || !Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: "customerId and items are required" });
   }
 
   // 2. Validate each item. Like the original Pet Store, prices come from the client.
@@ -52,55 +50,29 @@ app.post("/api/orders", async (req, res) => {
 
   const order = {
     id: randomUUID(),
-    customerName,
+    customerId: String(customerId),
     items: orderItems,
     total,
     status: "pending",
     createdAt: new Date().toISOString(),
   };
 
-  // 3. Save the order to Cosmos DB first, so it is never lost
-  try {
-    await ordersContainer.items.create(order);
-  } catch (err) {
-    console.error("Failed to save order:", err);
-    return res.status(500).json({ error: "Failed to save order" });
-  }
-
-  // 4. Then publish it to Service Bus for makeline-service
+  // 3. Hand the order to makeline-service through Service Bus.
+  //    makeline-service saves it to Cosmos DB when it picks it up.
   try {
     await sendOrder(order);
   } catch (err) {
-    // The order is already saved as "pending" and can be re-published later
     console.error("Failed to send order to Service Bus:", err);
+    return res
+      .status(503)
+      .json({ error: "Order queue unavailable, please try again" });
   }
 
-  res.status(201).json(order);
+  // 202 Accepted: the order is queued (pending) and will be processed shortly
+  res.status(202).json(order);
 });
 
-// ---------- List orders (called by store-admin), optional ?status= filter ----------
-app.get("/api/orders", async (req, res) => {
-  const status = req.query.status as string | undefined;
-  const querySpec = status
-    ? {
-        query:
-          "SELECT * FROM c WHERE c.status = @status ORDER BY c.createdAt DESC",
-        parameters: [{ name: "@status", value: status }],
-      }
-    : { query: "SELECT * FROM c ORDER BY c.createdAt DESC" };
-
-  try {
-    const { resources } = await ordersContainer.items
-      .query(querySpec)
-      .fetchAll();
-    res.json(resources);
-  } catch (err) {
-    console.error(err);
-    res.status(500).json({ error: "Failed to list orders" });
-  }
-});
-
-// ---------- Get one order (customer checks the status) ----------
+// ---------- Get one order (customer checks the status, read only) ----------
 app.get("/api/orders/:id", async (req, res) => {
   try {
     const { resource } = await ordersContainer
@@ -113,46 +85,6 @@ app.get("/api/orders/:id", async (req, res) => {
       return res.status(404).json({ error: "Order not found" });
     console.error(err);
     res.status(500).json({ error: "Failed to read order" });
-  }
-});
-
-// ---------- Fulfill an order (employee clicks "Complete" in store-admin) ----------
-app.patch("/api/orders/:id", async (req, res) => {
-  if (req.body.status !== "fulfilled") {
-    return res
-      .status(400)
-      .json({ error: "Only status 'fulfilled' is allowed" });
-  }
-
-  const item = ordersContainer.item(req.params.id, req.params.id);
-
-  try {
-    const { resource: order } = await item.read();
-    if (!order) return res.status(404).json({ error: "Order not found" });
-
-    // Status only moves forward: a fulfilled order cannot be changed again
-    if (order.status === "fulfilled") {
-      return res.status(409).json({ error: "Order already fulfilled" });
-    }
-
-    order.status = "fulfilled";
-    order.fulfilledAt = new Date().toISOString();
-
-    // Optimistic concurrency: only write if nobody changed the order since we read it
-    const { resource: updated } = await item.replace(order, {
-      accessCondition: { type: "IfMatch", condition: order._etag },
-    });
-    res.json(updated);
-  } catch (err: any) {
-    if (err.code === 404)
-      return res.status(404).json({ error: "Order not found" });
-    if (err.code === 412) {
-      return res
-        .status(409)
-        .json({ error: "Order was changed by someone else, please refresh" });
-    }
-    console.error(err);
-    res.status(500).json({ error: "Failed to update order" });
   }
 });
 
